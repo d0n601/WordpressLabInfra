@@ -1,0 +1,17 @@
+# Secrets and per-lab artifacts
+lab.conf
+labs/
+*.tfvars
+*.tfvars.json
+
+# Terraform state (contains generated credentials)
+.terraform/
+terraform.tfstate
+terraform.tfstate.*
+terraform.tfstate.d/
+crash.log
+
+# Wildcard certificate + its ACME account (private keys)
+certs/
+cert/.terraform/
+cert/terraform.tfstate*

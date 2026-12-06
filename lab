@@ -1,0 +1,276 @@
+#!/usr/bin/env bash
+# lab: spin WordPress security-research labs up and down on DigitalOcean.
+# Each lab is a Terraform workspace served at https://<name>.<DOMAIN>/.
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+cd "$ROOT"
+ROLES=(administrator editor author contributor subscriber)
+
+die() { echo "lab: $*" >&2; exit 1; }
+
+usage() {
+  cat <<'EOF'
+Usage:
+  lab up <name> [options]     Create (or rebuild) a lab and print its credentials
+      -p, --plugin slug[@version]   Install + activate a wordpress.org plugin (repeatable)
+      -u, --user login:role[:email] Add a user; role = administrator|editor|author|
+                                    contributor|subscriber (repeatable)
+      --php X.Y                     PHP version (default: newest available)
+      --allow CIDR                  Allowed source CIDR (repeatable; default: your IPv4)
+      --region SLUG  --size SLUG  --image SLUG  --admin-email EMAIL
+  lab down <name>             Destroy a lab (prints the credentials being discarded)
+  lab creds <name> [--json]   Print credentials (table, or JSON for automation)
+  lab refresh <name>          Re-apply with the lab's saved settings (e.g. your IP changed)
+  lab cert [--force]          Issue/renew the wildcard cert for *.DOMAIN (auto-run by `up`
+                              when missing or <30 days left; --force reissues now)
+  lab list                    List labs
+  lab ssh <name> [cmd...]     SSH as root (on the box, `wp ...` runs WP-CLI as www-data)
+
+Config: lab.conf (see lab.conf.example) and DIGITALOCEAN_TOKEN in the environment.
+EOF
+}
+
+load_conf() {
+  # shellcheck disable=SC1091
+  [ -f lab.conf ] && source ./lab.conf
+  DOMAIN=$(tr -d '[:space:]' <<<"${DOMAIN:-}")
+  DOMAIN=${DOMAIN%.}
+  [ -n "$DOMAIN" ] || die "DOMAIN not set (copy lab.conf.example to lab.conf)"
+  REGION=${REGION:-nyc3}
+  SIZE=${SIZE:-s-1vcpu-1gb}
+  IMAGE=${IMAGE:-ubuntu-26-04-x64}
+  local token=${DIGITALOCEAN_TOKEN:-${DIGITALOCEAN_ACCESS_TOKEN:-}}
+  [ -n "$token" ] || die "DIGITALOCEAN_TOKEN not set"
+  export TF_VAR_do_token=$token
+  DNS_TOKEN=${CERTBOT_DO_TOKEN:-$token}
+}
+
+need() { for c in "$@"; do command -v "$c" >/dev/null || die "missing dependency: $c"; done; }
+
+tf_init() {
+  [ -d .terraform/providers ] || terraform init -input=false >/dev/null
+}
+
+workspaces() { terraform workspace list | sed 's/^[* ]*//' | grep -v '^default$' | grep -v '^$' || true; }
+ws_exists() { workspaces | grep -qx "$1"; }
+
+check_name() {
+  [[ $1 =~ ^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$ && $1 != default ]] ||
+    die "invalid lab name '$1' (lowercase letters, digits, hyphens; max 32 chars)"
+}
+
+tf() { local ws=$1; shift; TF_WORKSPACE=$ws terraform "$@"; }
+
+save_creds() {
+  local name=$1
+  (umask 077; tf "$name" output -json | jq 'map_values(.value)' > "labs/$name/creds.json")
+}
+
+print_creds() {
+  local f="labs/$1/creds.json"
+  [ -s "$f" ] || die "no credentials for '$1'"
+  jq -r '
+    "Lab:        \(.name)",
+    "URL:        \(.url)",
+    "Admin:      \(.admin_url)",
+    "IP:         \(.ip)   (allowed from: \(.allowed_cidrs | join(", ")))",
+    "SSH:        \(.ssh_command)",
+    "Database:   \(.db.name)  user=\(.db.user)  pass=\(.db.password)",
+    "Plugins:    \(if (.plugins | length) == 0 then "(none)" else
+                   [.plugins[] | .slug + (if .version then "@" + .version else "" end)] | join(", ") end)",
+    ""' "$f"
+  {
+    printf 'LOGIN\tROLE\tPASSWORD\tEMAIL\n'
+    jq -r '
+      [.admin.user, "administrator", .admin.password, .admin.email],
+      (.users | to_entries[] | [.key, .value.role, .value.password, .value.email])
+      | @tsv' "$f"
+  } | column -t -s $'\t'
+  echo
+  echo "JSON: $ROOT/$f"
+  [ -z "${DOMAIN:-}" ] || echo "TLS:  $(cert_status)"
+}
+
+cmd_up() {
+  local name="" php="" admin_email="" region="" size="" image=""
+  local users='{}' plugins='[]' allow='[]'
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -p|--plugin)
+        [ $# -ge 2 ] || die "$1 needs a value"
+        local slug=${2%%@*} ver=""
+        [[ $2 == *@* ]] && ver=${2#*@}
+        [[ $slug =~ ^[a-z0-9_-]+$ ]] || die "bad plugin slug '$slug'"
+        [[ -z $ver || $ver =~ ^[A-Za-z0-9._-]+$ ]] || die "bad plugin version '$ver'"
+        plugins=$(jq -c --arg s "$slug" --arg v "$ver" \
+          '. + [{slug: $s} + (if $v == "" then {} else {version: $v} end)]' <<<"$plugins")
+        shift 2 ;;
+      -u|--user)
+        [ $# -ge 2 ] || die "$1 needs a value"
+        local login role email
+        IFS=: read -r login role email <<<"$2"
+        [[ $login =~ ^[A-Za-z0-9._-]+$ ]] || die "bad user login in '$2'"
+        [[ " ${ROLES[*]} " == *" ${role:-x} "* ]] ||
+          die "bad role '$role' for $login (use: ${ROLES[*]}; WordPress has no 'guest' role, subscriber is the closest)"
+        users=$(jq -c --arg l "$login" --arg r "$role" --arg e "${email:-}" \
+          '. + {($l): ({role: $r} + (if $e == "" then {} else {email: $e} end))}' <<<"$users")
+        shift 2 ;;
+      --allow)
+        [ $# -ge 2 ] || die "$1 needs a value"
+        allow=$(jq -c --arg c "$2" '. + [$c]' <<<"$allow"); shift 2 ;;
+      --php)          php=${2:?}; shift 2 ;;
+      --region)       region=${2:?}; shift 2 ;;
+      --size)         size=${2:?}; shift 2 ;;
+      --image)        image=${2:?}; shift 2 ;;
+      --admin-email)  admin_email=${2:?}; shift 2 ;;
+      -h|--help)      usage; exit 0 ;;
+      -*)             die "unknown option $1" ;;
+      *)              [ -z "$name" ] || die "unexpected argument '$1'"; name=$1; shift ;;
+    esac
+  done
+  [ -n "$name" ] || die "usage: lab up <name> [options]"
+  check_name "$name"
+  load_conf
+  tf_init
+
+  if ws_exists "$name"; then
+    echo "Lab '$name' exists; applying new settings (droplet is rebuilt if users/plugins/PHP changed)."
+  else
+    terraform workspace new "$name" >/dev/null
+    terraform workspace select default >/dev/null
+  fi
+
+  mkdir -p "labs/$name" && chmod 700 "labs/$name"
+  (umask 077; jq -n \
+    --arg domain "$DOMAIN" --arg region "${region:-$REGION}" --arg size "${size:-$SIZE}" \
+    --arg image "${image:-$IMAGE}" --arg php "$php" \
+    --arg admin_email "$admin_email" --argjson allow "$allow" \
+    --argjson users "$users" --argjson plugins "$plugins" \
+    '{domain: $domain, region: $region, size: $size, image: $image, php_version: $php,
+      admin_email: $admin_email, allowed_cidrs: $allow,
+      users: $users, plugins: $plugins}' > "labs/$name/tfvars.json")
+
+  apply "$name"
+}
+
+apply() {
+  local name=$1
+  ensure_cert
+  if ! tf "$name" apply -input=false -auto-approve -var-file="labs/$name/tfvars.json"; then
+    echo >&2
+    die "apply failed. Fix the cause and re-run, or clean up with: ./lab down $name"
+  fi
+  save_creds "$name"
+  echo
+  print_creds "$name"
+}
+
+CERT_DAYS_MIN=30
+
+cert_file() { echo "certs/$DOMAIN/fullchain.pem"; }
+
+cert_status() {
+  local f; f=$(cert_file)
+  [ -s "$f" ] || { echo "none"; return; }
+  echo "$(openssl x509 -in "$f" -noout -ext subjectAltName 2>/dev/null | tail -1 | sed 's/^ *//')," \
+    "expires $(openssl x509 -in "$f" -noout -enddate | cut -d= -f2)"
+}
+
+ensure_cert() {
+  local f; f=$(cert_file)
+  if [ -s "$f" ] && openssl x509 -in "$f" -noout -checkend $((CERT_DAYS_MIN * 86400)) >/dev/null; then
+    return
+  fi
+  echo "Wildcard certificate for *.$DOMAIN missing or expiring soon; issuing..."
+  issue_cert
+}
+
+issue_cert() {
+  [ -d cert/.terraform/providers ] || terraform -chdir=cert init -input=false >/dev/null
+  TF_VAR_do_token=$DNS_TOKEN TF_VAR_domain=$DOMAIN \
+    terraform -chdir=cert apply -input=false -auto-approve "$@" ||
+    die "certificate issuance failed"
+  echo "Certificate: $(cert_status)"
+}
+
+cmd_cert() {
+  load_conf
+  case ${1:-} in
+    --force) issue_cert -replace=acme_certificate.wildcard ;;
+    "")      issue_cert ;;
+    *)       die "usage: lab cert [--force]" ;;
+  esac
+}
+
+cmd_refresh() {
+  local name=${1:-}; [ -n "$name" ] || die "usage: lab refresh <name>"
+  load_conf; tf_init
+  ws_exists "$name" || die "no lab named '$name'"
+  [ -f "labs/$name/tfvars.json" ] || die "labs/$name/tfvars.json missing; run: lab up $name ..."
+  apply "$name"
+}
+
+cmd_down() {
+  local name=${1:-}; [ -n "$name" ] || die "usage: lab down <name>"
+  load_conf; tf_init
+  ws_exists "$name" || die "no lab named '$name'"
+  if [ -s "labs/$name/creds.json" ]; then
+    echo "Destroying lab; these credentials are being discarded:"
+    echo
+    print_creds "$name"
+    echo
+  fi
+  local varargs=(-var "domain=$DOMAIN")
+  [ -f "labs/$name/tfvars.json" ] && varargs=(-var-file="labs/$name/tfvars.json")
+  tf "$name" destroy -input=false -auto-approve "${varargs[@]}"
+  terraform workspace delete "$name" >/dev/null
+  rm -rf "labs/$name"
+  echo "Lab '$name' destroyed."
+}
+
+cmd_creds() {
+  local name=${1:-}; [ -n "$name" ] || die "usage: lab creds <name> [--json]"
+  tf_init
+  ws_exists "$name" || die "no lab named '$name'"
+  mkdir -p "labs/$name"
+  save_creds "$name"
+  if [ "${2:-}" = "--json" ]; then cat "labs/$name/creds.json"; else print_creds "$name"; fi
+}
+
+cmd_list() {
+  tf_init
+  local ws any=false
+  while read -r ws; do
+    [ -n "$ws" ] || continue
+    any=true
+    printf '%-20s %-16s %s\n' "$ws" \
+      "$(tf "$ws" output -raw ip 2>/dev/null || echo '-')" \
+      "$(tf "$ws" output -raw url 2>/dev/null || echo '(not deployed)')"
+  done < <(workspaces)
+  $any || echo "No labs."
+}
+
+cmd_ssh() {
+  local name=${1:-}; [ -n "$name" ] || die "usage: lab ssh <name> [cmd...]"
+  shift
+  local key="labs/$name/id_ed25519" ip
+  [ -f "$key" ] || die "no SSH key for '$name'"
+  ip=$(tf "$name" output -raw ip)
+  exec ssh -i "$key" -o UserKnownHostsFile="labs/$name/known_hosts" \
+    -o StrictHostKeyChecking=accept-new "root@$ip" "$@"
+}
+
+need terraform jq column openssl
+cmd=${1:-}; shift || true
+case $cmd in
+  up)       cmd_up "$@" ;;
+  down)     cmd_down "$@" ;;
+  creds)    cmd_creds "$@" ;;
+  refresh)  cmd_refresh "$@" ;;
+  cert)     cmd_cert "$@" ;;
+  list|ls)  cmd_list ;;
+  ssh)      cmd_ssh "$@" ;;
+  -h|--help|help|"") usage ;;
+  *)        die "unknown command '$cmd' (see: lab help)" ;;
+esac

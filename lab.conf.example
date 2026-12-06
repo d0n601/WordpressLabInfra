@@ -1,0 +1,17 @@
+# Copy to lab.conf (gitignored) and edit.
+
+# Domain whose DNS is hosted on DigitalOcean. Labs are served at <name>.<DOMAIN>.
+DOMAIN="example.com"
+
+# Defaults; each can be overridden per lab on the command line.
+REGION="nyc3"
+SIZE="s-1vcpu-1gb"
+IMAGE="ubuntu-26-04-x64"
+
+# API token. Can also come from the environment instead of this file.
+# DIGITALOCEAN_TOKEN="dop_v1_..."
+
+# Optional: a separate token used (on this machine only) for the Let's Encrypt
+# wildcard DNS-01 challenge. Scope it to domain read/write.
+# If unset, DIGITALOCEAN_TOKEN is used.
+# CERTBOT_DO_TOKEN="dop_v1_..."
